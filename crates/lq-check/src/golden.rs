@@ -340,7 +340,7 @@ pub struct MockDependencies<'a> {
 }
 
 impl<'a> MockDependencies<'a> {
-    fn new(theme: &'a Theme<'a>, mode: Mode, record_theme: &Object, recorded: &'a Value) -> Self {
+    pub(crate) fn new(theme: &'a Theme<'a>, mode: Mode, record_theme: &Object, recorded: &'a Value) -> Self {
         let fs = match recorded.get("fs").filter(|f| f.is_truthy()) {
             Some(f) => MockFileSystem::new(
                 f.get("theme").and_then(Value::as_object).cloned().unwrap_or_default(),
@@ -519,6 +519,12 @@ impl<'a> Dependencies<'a> for MockDependencies<'a> {
                 Arc::new(set.iter().filter_map(Value::as_str).map(String::from).collect())
             }
             Provider::Absent => Arc::new(BTreeSet::new()),
+        }
+    }
+    fn remote_file_size(&'a self, url: &str) -> u64 {
+        match provider(self.recorded, "remoteFileSize") {
+            Provider::Table(t) => t.get(url).and_then(Value::as_f64).map_or(0, |n| n as u64),
+            _ => 0,
         }
     }
     fn has_references(&self) -> bool {

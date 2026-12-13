@@ -130,6 +130,17 @@ fn check_raw_tag_node(tag: &LiquidRawTag<'_>, cx: &LiquidCx<'_, '_>) {
 
 impl LiquidSyntaxError {
     fn check_tag(&mut self, tag: &LiquidTag<'_>, cx: &LiquidCx<'_, '_>) {
+        // `tagCheckers[node.name] ?? misplacedTagCheckers[node.name]` finds `Object.prototype`
+        // members, which main's parser now accepts as tag names (a73b174f), and calls them as
+        // checkers: most throw, and the rest skip the base check.
+        if !cx.divergence(Divergence::LiquidSyntaxPrototypeTag) {
+            if let Some(result) = prototype_tag_checker(tag.name) {
+                if let Err(message) = result {
+                    cx.fail(super::shared_schema::type_error(message));
+                }
+                return;
+            }
+        }
         let source = cx.source();
         let p = tag.position;
         let raw = slice(source, tag.markup_position.start, tag.markup_position.end);
@@ -280,18 +291,25 @@ fn check_block(tag: &LiquidTag<'_>, raw: &str, cx: &LiquidCx<'_, '_>) {
             _ => None,
         })
     };
+    if let Some(dotted) = named().find(|a| a.name != "block.name" && a.name.contains('.')) {
+        return report(cx, dotted.position, &dotted_argument_message(&dotted.name));
+    }
+    // App settings map to JSON settings: only fixed scalars or flat arrays of them, and every
+    // occurrence is checked so a later fixed duplicate doesn't hide an earlier expression.
+    // `block.name` is metadata, not a setting (theme-tools 5740888d).
     if let Node::String(name) = &markup.name {
         if name.value.starts_with("shopify://apps/") {
-            if named().any(|a| a.name != "block.name") {
-                return report(cx, p, "Liquid syntax error: in 'block' - app blocks do not accept arguments");
+            if let Some(dynamic) = named().find(|a| a.name != "block.name" && !super::shared_args::is_fixed_app_setting(&a.value)) {
+                let message = format!(
+                    "Liquid syntax error: in 'block' - app block settings must be fixed values; '{}' is not a string, number, boolean or array of those",
+                    dynamic.name
+                );
+                return report(cx, dynamic.position, &message);
             }
             if has_content(tag) {
                 return report(cx, p, "Liquid syntax error: in 'block' - app blocks do not accept content");
             }
         }
-    }
-    if let Some(dotted) = named().find(|a| a.name != "block.name" && a.name.contains('.')) {
-        return report(cx, dotted.position, &dotted_argument_message(&dotted.name));
     }
     if named().any(|a| a.name == "block.name" && !matches!(a.value, Node::String(_))) {
         return report(cx, p, SYNTAX_ERROR);
@@ -793,7 +811,7 @@ fn check_comment_raw_tag(tag: &LiquidRawTag<'_>, cx: &LiquidCx<'_, '_>) {
     if !value.contains("{%") && !value.contains("{{") {
         return;
     }
-    let tokens = tokenize(value, TokenizeOptions::default());
+    let tokens = tokenize(value, TokenizeOptions::for_target(lq_syntax::ParseTarget::Main));
     let source = cx.source();
     let after = tag.block_end_position.end;
     if has_unbalanced_nested_tags(value, &tokens, source, after, "comment")
@@ -1066,4 +1084,18 @@ fn check_javascript_parser_error(error: &ParseError, cx: &LiquidCx<'_, '_>, sour
     if !has_closer {
         report_at(cx, location, "'javascript' tag was never closed");
     }
+}
+
+/// What calling `Object.prototype[name](node, context)` as a tag checker does: `None` when `name`
+/// isn't a member, `Ok` when the call returns, `Err` with the `TypeError` it throws.
+fn prototype_tag_checker(name: &str) -> Option<Result<(), &'static str>> {
+    Some(match name {
+        "constructor" | "toString" => Ok(()),
+        "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__" | "hasOwnProperty"
+        | "isPrototypeOf" | "propertyIsEnumerable" | "valueOf" => Err("Cannot convert undefined or null to object"),
+        "toLocaleString" => Err("Object.prototype.toLocaleString called on null or undefined"),
+        // `Object.prototype` itself: an object, not a function.
+        "__proto__" => Err("tagCheck is not a function"),
+        _ => return None,
+    })
 }
